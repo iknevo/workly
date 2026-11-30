@@ -85,25 +85,27 @@ export interface ResumeProfile {
   links: ProfileLink[] | null;
 }
 
+const LATEX_ESCAPES: Record<string, string> = {
+  "\\": "\\textbackslash{}",
+  "&": "\\&",
+  "%": "\\%",
+  $: "\\$",
+  "#": "\\#",
+  _: "\\_",
+  "{": "\\{",
+  "}": "\\}",
+  "~": "\\textasciitilde{}",
+  "^": "\\textasciicircum{}",
+  "<": "\\textless{}",
+  ">": "\\textgreater{}",
+};
+
+/**
+ * Escapes LaTeX special characters in a single pass, so the braces produced
+ * by one replacement (e.g. `\textbackslash{}`) are never escaped again.
+ */
 export function escapeLatex(text: string): string {
-  const replacements: Array<[RegExp, string]> = [
-    [/\\/g, "\\textbackslash{}"],
-    [/&/g, "\\&"],
-    [/%/g, "\\%"],
-    [/\$/g, "\\$"],
-    [/#/g, "\\#"],
-    [/_/g, "\\_"],
-    [/\{/g, "\\{"],
-    [/\}/g, "\\}"],
-    [/~/g, "\\textasciitilde{}"],
-    [/\^/g, "\\textasciicircum{}"],
-    [/</g, "\\textless{}"],
-    [/>/g, "\\textgreater{}"],
-  ];
-  return replacements.reduce(
-    (out, [pattern, replacement]) => out.replace(pattern, replacement),
-    text
-  );
+  return text.replace(/[\\&%$#_{}~^<>]/g, (ch) => LATEX_ESCAPES[ch]);
 }
 
 function escapeLatexUrl(url: string): string {

@@ -2,6 +2,7 @@
 
 import { useUser } from "@clerk/nextjs";
 import { useQuery } from "@tanstack/react-query";
+import { differenceInCalendarDays } from "date-fns";
 import {
   BadgeCheck,
   CalendarClock,
@@ -13,7 +14,7 @@ import {
   UserRound,
 } from "lucide-react";
 import Link from "next/link";
-import { Suspense, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { ErrorBoundary } from "react-error-boundary";
 
 import { cn } from "@/lib/utils";
@@ -108,45 +109,25 @@ export function Dashboard() {
 function DashboardContent() {
   const trpc = useTRPC();
   const { user } = useUser();
-  const now = useState(() => Date.now())[0];
+  const now = useNow(60_000);
 
-  const applicationsQuery = useQuery(trpc.applications.getMany.queryOptions());
-  const eventsQuery = useQuery(
-    trpc.events.getManyForMonth.queryOptions({
-      start: new Date(new Date().getFullYear(), new Date().getMonth(), 1),
-      end: new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0, 23, 59, 59, 999),
-    })
-  );
+  const statsQuery = useQuery(trpc.applications.getStats.queryOptions());
+  const nextEventQuery = useQuery(trpc.events.getNext.queryOptions());
   const meQuery = useQuery(trpc.users.getMe.queryOptions());
 
-  const applications = useMemo(() => applicationsQuery.data ?? [], [applicationsQuery.data]);
-  const events = useMemo(() => eventsQuery.data ?? [], [eventsQuery.data]);
   const me = meQuery.data;
+  const byStatus = statsQuery.data?.byStatus ?? ({} as Partial<Record<Status, number>>);
+  const total = statsQuery.data?.total ?? 0;
+  const active = (byStatus.applied ?? 0) + (byStatus.interviewing ?? 0);
+  const interviewing = byStatus.interviewing ?? 0;
+  const offers = byStatus.offer ?? 0;
 
-  const byStatus = useMemo(() => {
-    return applications.reduce<Record<Status, number>>(
-      (acc, app) => {
-        acc[app.status] = (acc[app.status] ?? 0) + 1;
-        return acc;
-      },
-      {} as Record<Status, number>
-    );
-  }, [applications]);
-
-  const total = applications.length;
-  const active = applications.filter((a) => ["applied", "interviewing"].includes(a.status)).length;
-  const interviewing = applications.filter((a) => a.status === "interviewing").length;
-  const offers = applications.filter((a) => a.status === "offer").length;
-
-  const nextEvent = useMemo(() => {
-    return events
-      .filter((e) => e.startTime.getTime() >= now)
-      .sort((a, b) => a.startTime.getTime() - b.startTime.getTime())[0];
-  }, [events, now]);
-
-  const nextApplication = nextEvent
-    ? applications.find((a) => a.id === nextEvent.applicationId)
-    : undefined;
+  // The server returns the next event at fetch time; hide it once it starts.
+  const nextEvent =
+    nextEventQuery.data && nextEventQuery.data.startTime.getTime() >= now
+      ? nextEventQuery.data
+      : undefined;
+  const nextApplication = nextEvent?.application ?? undefined;
 
   const profileScore = useMemo(() => {
     if (!me) return 0;
@@ -164,7 +145,7 @@ function DashboardContent() {
     return "Good evening";
   }, [now]);
 
-  if (applicationsQuery.isPending || meQuery.isPending) {
+  if (statsQuery.isPending || meQuery.isPending) {
     return <DashboardSkeleton />;
   }
 
@@ -199,25 +180,25 @@ function DashboardContent() {
         <StatCard
           icon={ListChecks}
           label="Total applications"
-          value={applicationsQuery.isLoading ? null : total}
+          value={statsQuery.isLoading ? null : total}
           hint="across your hunt"
         />
         <StatCard
           icon={Radio}
           label="Active"
-          value={applicationsQuery.isLoading ? null : active}
+          value={statsQuery.isLoading ? null : active}
           hint="applied or interviewing"
         />
         <StatCard
           icon={CalendarClock}
           label="Interviews"
-          value={applicationsQuery.isLoading ? null : interviewing}
+          value={statsQuery.isLoading ? null : interviewing}
           hint="currently interviewing"
         />
         <StatCard
           icon={BadgeCheck}
           label="Offers"
-          value={applicationsQuery.isLoading ? null : offers}
+          value={statsQuery.isLoading ? null : offers}
           hint="in hand"
         />
       </div>
@@ -229,7 +210,7 @@ function DashboardContent() {
             <CardDescription>Where every application stands.</CardDescription>
           </CardHeader>
           <CardContent>
-            {applicationsQuery.isLoading ? (
+            {statsQuery.isLoading ? (
               <div className="flex flex-col gap-4">
                 <Skeleton className="h-3 w-full" />
                 <Skeleton className="h-24 w-full" />
@@ -268,7 +249,7 @@ function DashboardContent() {
                     return (
                       <Link
                         key={status}
-                        href="/applications"
+                        href={`/applications?status=${status}`}
                         className="flex items-center justify-between gap-3 rounded-lg px-2 py-1.5 transition-colors hover:bg-muted/60"
                       >
                         <div className="flex min-w-0 items-center gap-2">
@@ -333,7 +314,7 @@ function DashboardContent() {
                     </span>
                   </div>
                   <div className="mt-0.5 flex items-center justify-between">
-                    <span className="text-sm text-muted-foreground">In</span>
+                    <span className="text-sm text-muted-foreground">When</span>
                     <span className="text-sm font-medium tabular-nums">
                       {countdown(nextEvent.startTime.getTime(), now)}
                     </span>
@@ -467,8 +448,18 @@ function StatCard({
 }
 
 function countdown(target: number, now: number) {
-  const days = Math.max(0, Math.ceil((target - now) / 86_400_000));
-  if (days === 0) return "today";
-  if (days === 1) return "tomorrow";
-  return `${days} days`;
+  const days = Math.max(0, differenceInCalendarDays(target, now));
+  if (days === 0) return "Today";
+  if (days === 1) return "Tomorrow";
+  return `In ${days} days`;
+}
+
+/** Current timestamp, refreshed every `intervalMs` so time-based UI doesn't go stale. */
+function useNow(intervalMs: number) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(id);
+  }, [intervalMs]);
+  return now;
 }

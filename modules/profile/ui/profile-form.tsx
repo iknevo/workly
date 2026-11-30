@@ -10,12 +10,14 @@ import {
   Sparkles,
   UserRound,
 } from "lucide-react";
+import { useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
-import type { Resolver } from "react-hook-form";
+import type { FieldErrors, Resolver } from "react-hook-form";
 
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { toast } from "@/components/ui/toast";
 
 import { BasicsTab } from "./tabs/basics-tab";
 import { EducationTab } from "./tabs/education-tab";
@@ -65,6 +67,27 @@ const toForm = (profile: UserProfile): ProfileFormInput => ({
   links: profile.links.map((l) => ({ label: l.label, url: l.url })),
 });
 
+const TAB_FOR_FIELD: Record<string, string> = {
+  skills: "skills",
+  experience: "experience",
+  education: "education",
+  projects: "projects",
+  links: "links",
+};
+
+/** Depth-first search for the first error message in a react-hook-form error tree. */
+function firstErrorMessage(errors: unknown): string | undefined {
+  if (!errors || typeof errors !== "object") return undefined;
+  const record = errors as Record<string, unknown>;
+  if (typeof record.message === "string" && record.message) return record.message;
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "ref") continue;
+    const message = firstErrorMessage(value);
+    if (message) return message;
+  }
+  return undefined;
+}
+
 export function ProfileForm({
   profile,
   onSave,
@@ -80,10 +103,26 @@ export function ProfileForm({
   });
 
   const name = useWatch({ control: form.control, name: "name" });
+  const [tab, setTab] = useState("basics");
+
+  // Errors in an inactive tab (or a collapsed entry) aren't rendered, so jump
+  // to the offending tab and surface the message instead of failing silently.
+  const onInvalid = (errors: FieldErrors<ProfileFormInput>) => {
+    const field = Object.keys(errors)[0];
+    if (field) setTab(TAB_FOR_FIELD[field] ?? "basics");
+    toast.add({
+      type: "error",
+      title: "Profile not saved",
+      description: firstErrorMessage(errors) ?? "Please fix the highlighted fields.",
+    });
+  };
 
   return (
-    <form className="flex flex-col gap-6" onSubmit={form.handleSubmit((values) => onSave(values))}>
-      <Tabs defaultValue="basics" className="w-full">
+    <form
+      className="flex flex-col gap-6"
+      onSubmit={form.handleSubmit((values) => onSave(values), onInvalid)}
+    >
+      <Tabs value={tab} onValueChange={(value) => setTab(String(value))} className="w-full">
         <TabsList className="w-full flex-wrap sm:w-fit">
           <TabsTrigger value="basics">
             <UserRound />

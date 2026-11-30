@@ -19,9 +19,28 @@ export function extractDomain(email: string | null | undefined): string {
 function sanitizePhrase(value: string): string {
   return value
     .toLowerCase()
-    .replace(/[^a-z0-9 ]/g, " ")
+    .replace(/[^\p{L}\p{N} ]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** True when `term` (already sanitized) appears in `haystack` as whole words. */
+function containsPhrase(haystack: string, term: string): boolean {
+  if (!term) return false;
+  return ` ${sanitizePhrase(haystack)} `.includes(` ${term} `);
+}
+
+function isExcludedSender(from: string, exclusions: string[]): boolean {
+  if (exclusions.length === 0) return false;
+  const sender = parseEmailAddress(from).toLowerCase();
+  if (!sender) return false;
+  const domain = extractDomain(sender);
+  return exclusions.some((raw) => {
+    const exclusion = raw.trim().toLowerCase();
+    if (!exclusion) return false;
+    if (exclusion.includes("@")) return exclusion === sender;
+    return domain === exclusion || domain.endsWith(`.${exclusion}`);
+  });
 }
 
 function isDomainKeyword(keyword: string): boolean {
@@ -116,6 +135,9 @@ export function buildImapSearchQueries({
     clauses.push({ from: term });
   }
 
+  // Without any search terms the query would match the whole mailbox.
+  if (clauses.length === 0) return [];
+
   const query: ImapSearchQuery = { since };
   if (clauses.length === 1) Object.assign(query, clauses[0]);
   else if (clauses.length > 1) query.or = clauses;
@@ -130,6 +152,8 @@ export function buildImapSearchQueries({
 export type ScoreContext = {
   companyPhrase: string;
   keywords: string[];
+  /** Sender addresses (or bare domains) that must never be linked. */
+  exclusions?: string[];
 };
 
 export type EmailEvaluation = {
@@ -151,24 +175,24 @@ export function evaluateEmail({
   bodyText?: string | null;
   context: ScoreContext;
 }): EmailEvaluation {
-  const fromLower = from.toLowerCase();
-  const subj = subject.toLowerCase();
-  const snip = snippet.toLowerCase();
-  const body = (bodyText ?? "").toLowerCase();
   const senderDomain = extractDomain(parseEmailAddress(from));
 
-  const terms = [
-    context.companyPhrase.trim().toLowerCase(),
+  if (isExcludedSender(from, context.exclusions ?? [])) {
+    return { include: false, score: 0, reasons: [] };
+  }
+
+  const rawTerms = [
+    context.companyPhrase,
     ...context.keywords.map((k) => k.trim().toLowerCase()).filter(Boolean),
-  ].filter((t) => t.length > 0);
+  ];
 
   const reasons: string[] = [];
   let include = false;
   let score = 0;
 
-  for (const term of terms) {
-    if (isDomainKeyword(term)) {
-      const domain = term.replace(/[^a-z0-9.\-]/g, "");
+  for (const raw of rawTerms) {
+    if (isDomainKeyword(raw)) {
+      const domain = raw.replace(/[^a-z0-9.\-]/g, "");
       if (
         domain &&
         senderDomain &&
@@ -181,10 +205,13 @@ export function evaluateEmail({
       continue;
     }
 
-    const inSubject = subj.includes(term);
-    const inFrom = fromLower.includes(term);
-    const inSnippet = snip.includes(term);
-    const inBody = body.includes(term);
+    const term = sanitizePhrase(raw);
+    if (!term) continue;
+
+    const inSubject = containsPhrase(subject, term);
+    const inFrom = containsPhrase(from, term);
+    const inSnippet = containsPhrase(snippet, term);
+    const inBody = containsPhrase(bodyText ?? "", term);
     if (inSubject || inFrom || inSnippet || inBody) {
       include = true;
       score += inSubject ? 35 : inFrom ? 30 : inBody ? 20 : 15;

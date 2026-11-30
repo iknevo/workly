@@ -13,7 +13,7 @@ import {
 } from "drizzle-orm";
 import { z } from "zod";
 
-import { generateTailoredResume } from "@/lib/ai";
+import { RESUME_MODEL, ResumeGenerationError, generateTailoredResume } from "@/lib/ai";
 import { decrypt } from "@/lib/encryption";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { buildResumeLatex, hasResumeData } from "@/lib/resume";
@@ -119,6 +119,21 @@ export const applicationsRouter = createTRPCRouter({
         .orderBy(desc(applications.appliedAt), desc(applications.createdAt));
     }),
 
+  getStats: protectedProcedure.query(async ({ ctx }) => {
+    const rows = await db
+      .select({ status: applications.status, count: count() })
+      .from(applications)
+      .where(eq(applications.userId, ctx.user.id))
+      .groupBy(applications.status);
+
+    const byStatus = Object.fromEntries(applicationStatus.enumValues.map((s) => [s, 0])) as Record<
+      (typeof applicationStatus.enumValues)[number],
+      number
+    >;
+    for (const row of rows) byStatus[row.status] = row.count;
+    return { byStatus, total: rows.reduce((sum, row) => sum + row.count, 0) };
+  }),
+
   getSources: protectedProcedure.query(async ({ ctx }) => {
     const rows = await db
       .selectDistinct({ source: applications.source })
@@ -223,43 +238,32 @@ export const applicationsRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => {
       const { user } = ctx;
 
-      const set: {
-        company?: string;
-        position?: string;
-        location?: string | null;
-        url?: string | null;
-        status?: typeof applications.$inferSelect.status;
-        salary?: string | null;
-        appliedAt?: Date | null;
-        source?: string | null;
-        jobDescription?: string | null;
-        notes?: string | null;
-        baseResumeId?: string | null;
-        mailKeywords?: string[];
-        mailExclusions?: string[];
-        updatedAt: Date;
-      } = {
+      // Only touch columns the caller actually sent, so a partial update
+      // (e.g. a status change) can't wipe the other fields. Empty strings
+      // clear optional fields.
+      const optional = <T>(value: T | null | undefined) =>
+        value === undefined ? undefined : value || null;
+
+      const set: Partial<typeof applications.$inferInsert> = {
         company: input.company,
         position: input.position,
-        location: input.location || null,
-        url: input.url || null,
+        location: optional(input.location),
+        url: optional(input.url),
         status: input.status,
-        salary: input.salary || null,
-        appliedAt: input.appliedAt || null,
-        source: input.source || null,
-        jobDescription: input.jobDescription || null,
-        notes: input.notes || null,
-        baseResumeId: input.baseResumeId || null,
+        salary: optional(input.salary),
+        appliedAt: optional(input.appliedAt),
+        source: optional(input.source),
+        jobDescription: optional(input.jobDescription),
+        notes: optional(input.notes),
+        baseResumeId: optional(input.baseResumeId),
+        mailKeywords:
+          input.mailKeywords === undefined ? undefined : ((input.mailKeywords as string[]) ?? []),
+        mailExclusions:
+          input.mailExclusions === undefined
+            ? undefined
+            : ((input.mailExclusions as string[]) ?? []),
         updatedAt: new Date(),
       };
-
-      if (input.mailKeywords !== undefined) {
-        set.mailKeywords = (input.mailKeywords as string[] | undefined) ?? [];
-      }
-
-      if (input.mailExclusions !== undefined) {
-        set.mailExclusions = (input.mailExclusions as string[] | undefined) ?? [];
-      }
 
       const [updated] = await db
         .update(applications)
@@ -292,14 +296,6 @@ export const applicationsRouter = createTRPCRouter({
     )
     .mutation(async ({ ctx, input }) => {
       const { user } = ctx;
-
-      const limit = await checkRateLimit(`ai:${user.id}`);
-      if (!limit.success) {
-        throw new TRPCError({
-          code: "TOO_MANY_REQUESTS",
-          message: "AI generation rate limit exceeded. Please try again later.",
-        });
-      }
 
       const [application] = await db
         .select()
@@ -356,15 +352,37 @@ export const applicationsRouter = createTRPCRouter({
         });
       }
 
-      const content = await generateTailoredResume(
-        {
-          baseResume: baseContent,
-          jobDescription: application.jobDescription,
-          company: application.company,
-          position: application.position,
-        },
-        userApiKey ?? undefined
-      );
+      // Only count attempts that actually reach the AI provider.
+      const limit = await checkRateLimit(`ai:${user.id}`);
+      if (!limit.success) {
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "AI generation rate limit exceeded. Please try again later.",
+        });
+      }
+
+      let content: string;
+      try {
+        content = await generateTailoredResume(
+          {
+            baseResume: baseContent,
+            jobDescription: application.jobDescription,
+            company: application.company,
+            position: application.position,
+          },
+          userApiKey ?? undefined
+        );
+      } catch (err) {
+        if (err instanceof ResumeGenerationError) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: err.message });
+        }
+        console.error("AI resume generation failed", err);
+        throw new TRPCError({
+          code: "BAD_GATEWAY",
+          message:
+            "The AI provider could not generate a resume. Check your Groq API key in Settings and try again.",
+        });
+      }
 
       const [applicationResume] = await db
         .insert(applicationResumes)
@@ -372,7 +390,7 @@ export const applicationsRouter = createTRPCRouter({
           applicationId: application.id,
           baseResumeId,
           content,
-          model: "openai/gpt-oss-120b",
+          model: RESUME_MODEL,
           jobDescriptionSnapshot: application.jobDescription,
         })
         .returning();

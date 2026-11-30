@@ -15,13 +15,11 @@ export default function RootError({
     console.error(error);
   }, [error]);
 
+  // Rendered inside the root layout, so no <html>/<body> here; errors in the
+  // root layout itself are handled by global-error.tsx.
   return (
-    <html>
-      <body>
-        <div className="flex min-h-screen items-center justify-center p-6">
-          <ErrorFallback error={error} resetErrorBoundary={unstable_retry} />
-        </div>
-      </body>
-    </html>
+    <div className="flex min-h-screen items-center justify-center p-6">
+      <ErrorFallback error={error} resetErrorBoundary={unstable_retry} />
+    </div>
   );
 }

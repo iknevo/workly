@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -56,13 +56,16 @@ export function EditApplication({ applicationId }: { applicationId: string }) {
 function EditApplicationContent({ applicationId }: { applicationId: string }) {
   const router = useRouter();
   const trpc = useTRPC();
+  const queryClient = useQueryClient();
 
   const applicationQuery = useQuery(trpc.applications.getOne.queryOptions({ id: applicationId }));
   const application = applicationQuery.data;
 
   const update = useMutation(
     trpc.applications.update.mutationOptions({
-      onSuccess: () => {
+      onSuccess: (updated) => {
+        queryClient.setQueryData(trpc.applications.getOne.queryKey({ id: applicationId }), updated);
+        queryClient.invalidateQueries({ queryKey: trpc.applications.pathKey() });
         toast.add({ type: "success", title: "Application updated" });
         router.push(`/applications/${applicationId}`);
       },
@@ -102,7 +105,7 @@ function EditApplicationContent({ applicationId }: { applicationId: string }) {
               initial={application}
               onSubmit={(data) => update.mutate({ id: applicationId, ...data })}
               submitLabel="Save changes"
-              submitting={update.isPending}
+              submitting={update.isPending || update.isSuccess}
             />
           )}
         </CardContent>

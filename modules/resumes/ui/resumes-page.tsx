@@ -120,8 +120,9 @@ function ResumeCard({
 
   const remove = useMutation(
     trpc.resumes.remove.mutationOptions({
-      onSuccess: () => {
+      onSuccess: (deleted) => {
         toast.add({ type: "success", title: "Resume deleted" });
+        queryClient.removeQueries({ queryKey: trpc.resumes.getOne.queryKey({ id: deleted.id }) });
         queryClient.invalidateQueries({ queryKey: trpc.resumes.getMany.queryKey() });
       },
       onError: (error) =>

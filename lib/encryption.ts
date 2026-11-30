@@ -2,12 +2,29 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 
 import { env } from "@/config/env";
 
+const KEY_BYTES = 32;
+
+function decodeKey(): Buffer | null {
+  if (!env.ENCRYPTION_KEY) return null;
+  const key = Buffer.from(env.ENCRYPTION_KEY, "base64");
+  return key.length === KEY_BYTES ? key : null;
+}
+
+/** True when ENCRYPTION_KEY is set to a valid base64-encoded 32-byte key. */
+export function isEncryptionConfigured(): boolean {
+  return decodeKey() !== null;
+}
+
 function getKey(): Buffer {
-  const key = env.ENCRYPTION_KEY;
+  const key = decodeKey();
   if (!key) {
-    throw new Error("ENCRYPTION_KEY is not configured");
+    throw new Error(
+      env.ENCRYPTION_KEY
+        ? `ENCRYPTION_KEY must be a base64-encoded ${KEY_BYTES}-byte key (generate one with \`openssl rand -base64 32\`).`
+        : "ENCRYPTION_KEY is not configured"
+    );
   }
-  return Buffer.from(key, "base64");
+  return key;
 }
 
 export function encrypt(plaintext: string): string {

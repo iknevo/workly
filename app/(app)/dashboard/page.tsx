@@ -9,8 +9,8 @@ export const metadata: Metadata = { title: "Dashboard" };
 export default async function DashboardPage() {
   await auth.protect();
 
-  prefetch(trpc.applications.getMany.queryOptions());
-  prefetch(trpc.events.getManyForMonth.queryOptions({ start: startOfMonth(), end: endOfMonth() }));
+  prefetch(trpc.applications.getStats.queryOptions());
+  prefetch(trpc.events.getNext.queryOptions());
   prefetch(trpc.users.getMe.queryOptions());
 
   return (
@@ -18,14 +18,4 @@ export default async function DashboardPage() {
       <Dashboard />
     </HydrateClient>
   );
-}
-
-function startOfMonth() {
-  const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth(), 1);
-}
-
-function endOfMonth() {
-  const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
 }

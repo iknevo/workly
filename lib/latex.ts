@@ -1,3 +1,5 @@
+import { diagnoseLatex } from "@/lib/latex-check";
+
 import { env } from "@/config/env";
 
 export type CompileResult =
@@ -11,12 +13,29 @@ function hasLoneDisplayMathOpen(tex: string): boolean {
   return /(?<![\\])\\\[/.test(tex);
 }
 
-function addMathHint(error: string, tex: string): string {
-  const mathLike = /display math should end/i.test(error) || /missing \$ inserted/i.test(error);
-  if (mathLike || hasLoneDisplayMathOpen(tex)) {
-    return `${error}\n\n${MATH_ERROR_HINT}`;
+/**
+ * Builds a readable failure message. TexAPI often returns no log at all, so
+ * local diagnostics are appended to point at the likely culprit.
+ */
+function describeFailure(compilerErrors: string[], tex: string): string {
+  const parts = ["LaTeX compilation failed."];
+  const details = compilerErrors.map((e) => e.trim()).filter(Boolean);
+  if (details.length > 0) parts.push(details.join("\n"));
+
+  const issues = diagnoseLatex(tex);
+  if (issues.length > 0) {
+    parts.push(`Likely problems:\n${issues.map((issue) => `- ${issue}`).join("\n")}`);
+  } else if (details.length === 0) {
+    parts.push(
+      "The compiler returned no details. Check recent edits for typos or unbalanced braces."
+    );
   }
-  return error;
+
+  const text = parts.join("\n\n");
+  const mathLike = details.some(
+    (e) => /display math should end/i.test(e) || /missing \$ inserted/i.test(e)
+  );
+  return mathLike || hasLoneDisplayMathOpen(tex) ? `${text}\n\n${MATH_ERROR_HINT}` : text;
 }
 
 const TEXAPI_COMPILE_URL = "https://texapi.ovh/api/latex/compile";
@@ -41,18 +60,25 @@ export async function compileLatex(tex: string): Promise<CompileResult> {
 
     const contentType = compileRes.headers.get("content-type") ?? "";
 
-    if (contentType.includes("application/json")) {
+    // Matches both application/json and application/problem+json (RFC 9457),
+    // which TexAPI uses for 422 compile failures.
+    if (contentType.includes("json")) {
       const data = (await compileRes.json()) as {
-        status: "success" | "error";
+        status?: "success" | "error";
         errors?: string[];
         resultPath?: string | null;
+        // problem+json fields
+        title?: string;
+        detail?: string;
       };
 
-      const log = data.errors?.join("\n") ?? "";
-
-      if (data.status === "error" || !data.resultPath) {
-        const detail = data.errors?.join("\n") ?? "LaTeX compilation failed.";
-        return { ok: false, error: addMathHint(detail, tex) };
+      if (!compileRes.ok || data.status !== "success" || !data.resultPath) {
+        const errors = data.errors?.length
+          ? data.errors
+          : [data.detail, data.title].filter(
+              (v): v is string => !!v && !/^(latex )?compilation failed\.?$/i.test(v)
+            );
+        return { ok: false, error: describeFailure(errors, tex) };
       }
 
       const pdfRes = await fetch(data.resultPath);
@@ -64,7 +90,11 @@ export async function compileLatex(tex: string): Promise<CompileResult> {
       }
 
       const pdfBuffer = Buffer.from(await pdfRes.arrayBuffer());
-      return { ok: true, pdfBase64: pdfBuffer.toString("base64"), log };
+      return {
+        ok: true,
+        pdfBase64: pdfBuffer.toString("base64"),
+        log: data.errors?.join("\n") ?? "",
+      };
     }
 
     if (compileRes.ok && contentType.includes("application/pdf")) {
@@ -72,10 +102,13 @@ export async function compileLatex(tex: string): Promise<CompileResult> {
       return { ok: true, pdfBase64: pdfBuffer.toString("base64"), log: "" };
     }
 
-    const errorText = await compileRes.text();
+    const errorText = (await compileRes.text()).trim();
     return {
       ok: false,
-      error: addMathHint(errorText || "LaTeX compilation failed.", tex),
+      error: describeFailure(
+        errorText && !errorText.startsWith("<") ? [errorText.slice(0, 500)] : [],
+        tex
+      ),
     };
   } catch (err) {
     return {
