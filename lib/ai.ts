@@ -1,12 +1,16 @@
 import { createGroq } from "@ai-sdk/groq";
 import { generateText } from "ai";
 
+import { sanitizeGeneratedLatex } from "@/lib/latex-check";
+
 import { env } from "@/config/env";
 
 const serverGroq = env.GROQ_API_KEY ? createGroq({ apiKey: env.GROQ_API_KEY }) : null;
 
 export const RESUME_MODEL = "openai/gpt-oss-120b";
-export const RESUME_MAX_OUTPUT_TOKENS = 4096;
+// gpt-oss spends part of this budget on reasoning, so leave plenty of room
+// for a full resume (~16k chars of LaTeX is roughly 5-6k tokens).
+export const RESUME_MAX_OUTPUT_TOKENS = 16384;
 export const RESUME_MAX_JOB_DESCRIPTION_CHARS = 8000;
 export const RESUME_MAX_RESUME_CHARS = 16000;
 
@@ -18,6 +22,9 @@ function truncate(text: string, maxChars: number): string {
 export function isAIEnabled(): boolean {
   return serverGroq !== null;
 }
+
+/** Thrown for problems the user can fix (bad input, truncated output). */
+export class ResumeGenerationError extends Error {}
 
 export interface GenerateResumeInput {
   baseResume: string;
@@ -38,6 +45,8 @@ Rules:
 - Keep every claim honest: never fabricate dates, employers, degrees, or metrics. If a metric is not in the original resume, do not invent it.
 - Prioritize and emphasize experience that matches the job's requirements. You may move the most relevant sections earlier in the resume.
 - The resume should fit on one to two pages.
+- Every line you write must compile with pdfLaTeX. Escape special characters in text: write \\% (e.g. 30\\%), \\&, \\#, \\$, \\_ and never leave them bare.
+- Use plain ASCII punctuation. Do not use emoji, arrows, check marks, or other Unicode symbols; use -- for ranges and --- for dashes.
 - Output ONLY the raw LaTeX source. No markdown fences, no commentary, no explanation. Start with \\documentclass and end with \\end{document}.`;
 
 export async function generateTailoredResume(
@@ -53,6 +62,13 @@ export async function generateTailoredResume(
 
   const { baseResume, jobDescription, company, position } = input;
 
+  // Cutting LaTeX mid-document would hand the model a broken resume.
+  if (baseResume.length > RESUME_MAX_RESUME_CHARS) {
+    throw new ResumeGenerationError(
+      `The base resume is too long to tailor (${baseResume.length.toLocaleString()} characters, max ${RESUME_MAX_RESUME_CHARS.toLocaleString()}).`
+    );
+  }
+
   const userPrompt = `Company: ${company}
 Position: ${position}
 
@@ -60,11 +76,11 @@ Position: ${position}
 ${truncate(jobDescription, RESUME_MAX_JOB_DESCRIPTION_CHARS)}
 
 === ORIGINAL RESUME (LaTeX) ===
-${truncate(baseResume, RESUME_MAX_RESUME_CHARS)}
+${baseResume}
 
 Rewrite the resume above so it is tailored to this job. Output only the LaTeX source.`;
 
-  const { text } = await generateText({
+  const { text, finishReason } = await generateText({
     model: groqClient(RESUME_MODEL),
     system: SYSTEM_PROMPT,
     prompt: userPrompt,
@@ -72,7 +88,15 @@ Rewrite the resume above so it is tailored to this job. Output only the LaTeX so
     maxOutputTokens: RESUME_MAX_OUTPUT_TOKENS,
   });
 
-  return stripLatexFences(text);
+  // Repair the mistakes models commonly make (bare %, &, #, Unicode symbols,
+  // commentary around the document) before saving.
+  const latex = sanitizeGeneratedLatex(stripLatexFences(text));
+  if (finishReason === "length" || !latex.includes("\\end{document}")) {
+    throw new ResumeGenerationError(
+      "The AI response was cut off before the resume was complete. Please try again."
+    );
+  }
+  return latex;
 }
 
 function stripLatexFences(output: string): string {

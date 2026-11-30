@@ -39,7 +39,12 @@ import { useConfirm } from "@/hooks/use-confirm";
 import { EVENT_TYPE_CONFIG } from "@/modules/applications/constants";
 import { useTRPC } from "@/trpc/client";
 
-const eventFormSchema = insertEventSchema.omit({ userId: true });
+const eventFormSchema = insertEventSchema
+  .omit({ userId: true })
+  .refine((v) => !v.endTime || !v.startTime || v.endTime > v.startTime, {
+    message: "End time must be after the start time",
+    path: ["endTime"],
+  });
 type EventFormValues = z.infer<typeof eventFormSchema>;
 type Event = typeof events.$inferSelect;
 
@@ -91,16 +96,21 @@ export function EventFormDialog({
 
   const [title, startTime] = useWatch({ control: form.control, name: ["title", "startTime"] });
 
+  // Moving the start keeps the event's duration by shifting the end with it.
+  const changeStart = (next: Date, onChange: (value: Date) => void) => {
+    const prevStart = form.getValues("startTime");
+    const end = form.getValues("endTime");
+    onChange(next);
+    if (prevStart && end) {
+      form.setValue("endTime", new Date(end.getTime() + (next.getTime() - prevStart.getTime())), {
+        shouldValidate: form.formState.isSubmitted,
+      });
+    }
+  };
+
+  // Month view, timelines and the dashboard's "next up" all derive from events.
   const invalidate = () => {
-    queryClient.invalidateQueries({ queryKey: trpc.events.getManyForMonth.queryKey() });
-    const applicationIds = new Set([linkedApplicationId, form.getValues("applicationId")]);
-    applicationIds.forEach((applicationId) => {
-      if (applicationId) {
-        queryClient.invalidateQueries({
-          queryKey: trpc.events.getManyForApplication.queryKey({ applicationId }),
-        });
-      }
-    });
+    queryClient.invalidateQueries({ queryKey: trpc.events.pathKey() });
   };
 
   const create = useMutation(
@@ -285,8 +295,9 @@ export function EventFormDialog({
                         selected={field.value ?? undefined}
                         onSelect={(date) => {
                           if (date) {
-                            field.onChange(
-                              mergeTime(date, field.value ? toTimeString(field.value) : "09:00")
+                            changeStart(
+                              mergeTime(date, field.value ? toTimeString(field.value) : "09:00"),
+                              field.onChange
                             );
                           }
                         }}
@@ -296,7 +307,9 @@ export function EventFormDialog({
                   </Popover>
                   <TimePicker
                     value={field.value ? toTimeString(field.value) : ""}
-                    onChange={(time) => field.onChange(mergeTime(field.value ?? new Date(), time))}
+                    onChange={(time) =>
+                      changeStart(mergeTime(field.value ?? new Date(), time), field.onChange)
+                    }
                     className="w-30"
                   />
                 </div>

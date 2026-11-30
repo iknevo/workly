@@ -43,7 +43,15 @@ import {
 import { exportToPdf } from "@/modules/applications/lib/export";
 import { useTRPC } from "@/trpc/client";
 
-const FILTERS = ["all", "applied", "interviewing", "offer", "rejected", "draft"] as const;
+const FILTERS = [
+  "all",
+  "applied",
+  "interviewing",
+  "offer",
+  "rejected",
+  "withdrawn",
+  "draft",
+] as const;
 
 function getPageNumbers(current: number, totalPages: number): (number | "ellipsis")[] {
   if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
@@ -86,7 +94,11 @@ function ApplicationsListSkeleton() {
   );
 }
 
-export function ApplicationsList() {
+export function ApplicationsList({
+  initialStatus,
+}: {
+  initialStatus?: Exclude<(typeof FILTERS)[number], "all">;
+}) {
   return (
     <Suspense fallback={<ApplicationsListSkeleton />}>
       <ErrorBoundary
@@ -94,16 +106,20 @@ export function ApplicationsList() {
           <ErrorFallback error={error as Error} resetErrorBoundary={resetErrorBoundary} />
         )}
       >
-        <ApplicationsListSuspense />
+        <ApplicationsListSuspense initialStatus={initialStatus} />
       </ErrorBoundary>
     </Suspense>
   );
 }
 
-function ApplicationsListSuspense() {
+function ApplicationsListSuspense({
+  initialStatus,
+}: {
+  initialStatus?: Exclude<(typeof FILTERS)[number], "all">;
+}) {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
-  const [filter, setFilter] = useState<(typeof FILTERS)[number]>("all");
+  const [filter, setFilter] = useState<(typeof FILTERS)[number]>(initialStatus ?? "all");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
@@ -143,6 +159,12 @@ function ApplicationsListSuspense() {
   const applications = useMemo(() => applicationsQuery.data?.items ?? [], [applicationsQuery.data]);
   const total = applicationsQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / APPLICATIONS_PAGE_SIZE));
+
+  // If items were removed and the current page no longer exists, step back to
+  // the last page rather than showing an empty grid.
+  if (applicationsQuery.data && !applicationsQuery.isPlaceholderData && page > totalPages) {
+    setPage(totalPages);
+  }
 
   const availableSources = useMemo(() => {
     const sources = applicationsQuerySources.data ?? [];

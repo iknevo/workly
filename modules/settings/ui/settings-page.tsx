@@ -71,27 +71,30 @@ function ApiKeySection() {
   const hasKey = statusQuery.data?.hasKey ?? false;
 
   const [key, setKey] = useState("");
-  const [saving, setSaving] = useState(false);
 
   const saveMutation = useMutation(
     trpc.users.updateApiKey.mutationOptions({
-      onSuccess: () => {
+      onSuccess: (_data, variables) => {
         setKey("");
         queryClient.invalidateQueries({ queryKey: trpc.users.getApiKeyStatus.queryKey() });
-        toast.add({ title: "API key saved" });
+        toast.add({
+          type: "success",
+          title: variables.apiKey ? "API key saved" : "API key removed",
+        });
       },
+      onError: (error) =>
+        toast.add({ type: "error", title: "Could not update API key", description: error.message }),
     })
   );
+  const saving = saveMutation.isPending;
 
   const handleSave = () => {
     if (!key.trim()) return;
-    setSaving(true);
-    saveMutation.mutate({ apiKey: key.trim() }, { onSettled: () => setSaving(false) });
+    saveMutation.mutate({ apiKey: key.trim() });
   };
 
   const handleClear = () => {
-    setSaving(true);
-    saveMutation.mutate({ apiKey: "" }, { onSettled: () => setSaving(false) });
+    saveMutation.mutate({ apiKey: "" });
   };
 
   return (
@@ -226,7 +229,8 @@ function SettingsPageContent() {
   const configuredQuery = useQuery(trpc.mail.isConfigured.queryOptions());
 
   const accounts = accountsQuery.data ?? [];
-  const configured = configuredQuery.data?.configured ?? false;
+  // Undefined while loading, so the "not configured" notice doesn't flash.
+  const configured = configuredQuery.data?.configured;
 
   const [provider, setProvider] = useState("gmail");
   const [guideProvider, setGuideProvider] = useState<string | null>(null);
@@ -250,6 +254,9 @@ function SettingsPageContent() {
         setEmail("");
         setAppPassword("");
         setProvider("gmail");
+        setHost("");
+        setPort("993");
+        setShowAdvanced(false);
         queryClient.invalidateQueries({ queryKey: trpc.mail.getAccounts.queryKey() });
       },
       onError: (error) =>
@@ -275,8 +282,9 @@ function SettingsPageContent() {
       provider: provider as "gmail" | "yahoo" | "icloud" | "imap",
       email,
       appPassword,
-      host: host.trim() || undefined,
-      port: port ? Number(port) : undefined,
+      // Host/port only apply to custom IMAP; never leak them into a preset.
+      host: provider === "imap" ? host.trim() || undefined : undefined,
+      port: provider === "imap" && port ? Number(port) : undefined,
     });
   };
 
@@ -355,7 +363,7 @@ function SettingsPageContent() {
               </div>
             )}
 
-            {!configured ? (
+            {configured === false ? (
               <div className="flex flex-col gap-1">
                 <span className="text-sm font-medium">Email tracking</span>
                 <span className="text-xs text-muted-foreground">

@@ -1,9 +1,11 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Settings, Sparkles, Trash2 } from "lucide-react";
+import { Loader2, Settings, Sparkles, Trash2, Wand2 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { sanitizeGeneratedLatex } from "@/lib/latex-check";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -212,6 +214,7 @@ export function ResumeTab({ applicationId }: { applicationId: string }) {
                   <Button
                     variant="ghost"
                     size="icon-sm"
+                    aria-label="Delete tailored resume"
                     onClick={() => handleDelete(resume.id)}
                     disabled={remove.isPending}
                   >
@@ -291,6 +294,12 @@ function ResumeEditorInner({
     "idle"
   );
   const [compileError, setCompileError] = useState<string | null>(null);
+  // Only computed after a failed compile; the fix is applied to the editor so
+  // the user can review it before saving.
+  const autoFixed = useMemo(
+    () => (compileStatus === "error" ? sanitizeGeneratedLatex(content) : content),
+    [compileStatus, content]
+  );
 
   const previewUrlRef = useRef<string | null>(null);
   const requestIdRef = useRef(0);
@@ -340,7 +349,7 @@ function ResumeEditorInner({
         },
         onError: (error) => {
           if (id !== requestIdRef.current) return;
-          setCompileError(error.message.slice(0, 300));
+          setCompileError(error.message.slice(0, 2000));
           setCompileStatus("error");
         },
       }
@@ -396,9 +405,23 @@ function ResumeEditorInner({
             </span>
           </div>
           {compileStatus === "error" && compileError && (
-            <p className="max-h-24 overflow-auto rounded-lg bg-destructive/10 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-destructive">
-              {compileError}
-            </p>
+            <div className="flex flex-col gap-2 rounded-lg bg-destructive/10 p-2">
+              <p className="max-h-40 overflow-auto font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-destructive">
+                {compileError}
+              </p>
+              {autoFixed !== content && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="self-start"
+                  onClick={() => setContent(autoFixed)}
+                >
+                  <Wand2 />
+                  Auto-fix common issues
+                </Button>
+              )}
+            </div>
           )}
           <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-lg border bg-white">
             {previewUrl ? (

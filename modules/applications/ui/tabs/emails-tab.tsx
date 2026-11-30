@@ -80,11 +80,13 @@ export function EmailsTab({ applicationId }: { applicationId: string }) {
     trpc.mail.sync.mutationOptions({
       onSuccess: (result) => {
         toast.add({
-          type: "success",
-          title: "Sync complete",
+          type: result.failures.length > 0 ? "warning" : "success",
+          title: result.failures.length > 0 ? "Sync partially failed" : "Sync complete",
           description: `${result.insertedCount} new email${
             result.insertedCount === 1 ? "" : "s"
-          } found${result.removedCount > 0 ? `, ${result.removedCount} no longer match` : ""}.`,
+          } found${result.removedCount > 0 ? `, ${result.removedCount} no longer match` : ""}.${
+            result.failures.length > 0 ? `\n${result.failures.join("\n")}` : ""
+          }`,
         });
         queryClient.invalidateQueries({ queryKey: getForApplicationKey });
       },
@@ -153,11 +155,11 @@ export function EmailsTab({ applicationId }: { applicationId: string }) {
     trpc.mail.rematch.mutationOptions({
       onSuccess: (result) => {
         toast.add({
-          type: "success",
-          title: "Re-match complete",
-          description: `${result.insertedCount} email${result.insertedCount === 1 ? "" : "s"} matched${
+          type: result.failures.length > 0 ? "warning" : "success",
+          title: result.failures.length > 0 ? "Re-match partially failed" : "Re-match complete",
+          description: `${result.insertedCount} new email${result.insertedCount === 1 ? "" : "s"} matched${
             result.removedCount > 0 ? `, ${result.removedCount} no longer match` : ""
-          }.`,
+          }.${result.failures.length > 0 ? `\n${result.failures.join("\n")}` : ""}`,
         });
         queryClient.invalidateQueries({ queryKey: getForApplicationKey });
       },
@@ -352,6 +354,7 @@ export function EmailsTab({ applicationId }: { applicationId: string }) {
                   <Button
                     variant="ghost"
                     size="icon-sm"
+                    aria-label="Hide email and exclude sender"
                     onClick={(e) => {
                       e.stopPropagation();
                       hideEmail.mutate({ emailId: email.id, applicationId });

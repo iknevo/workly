@@ -8,6 +8,9 @@ import { simpleParser } from "mailparser";
 
 export type MailProvider = "gmail" | "yahoo" | "icloud" | "imap";
 
+/** Bytes of raw message source downloaded per email during sync. */
+export const SYNC_SOURCE_MAX_LENGTH = 20000;
+
 export type ImapAccountConfig = {
   provider: MailProvider;
   email: string;
@@ -42,9 +45,16 @@ export function resolveImapConfig(input: {
   return {
     provider: input.provider,
     email: input.email.trim().toLowerCase(),
-    appPassword: input.appPassword.trim().replace(/\s+/g, ""),
-    host: input.host?.trim() || preset.host,
-    port: input.port ?? preset.port,
+    // Provider app passwords are displayed in space-separated groups; a real
+    // custom IMAP password may legitimately contain spaces.
+    appPassword:
+      input.provider === "imap"
+        ? input.appPassword.trim()
+        : input.appPassword.trim().replace(/\s+/g, ""),
+    // Host/port overrides only apply to custom IMAP; known providers always
+    // use their preset server.
+    host: input.provider === "imap" ? input.host?.trim() || preset.host : preset.host,
+    port: input.provider === "imap" ? (input.port ?? preset.port) : preset.port,
     folder: preset.folder,
   };
 }
@@ -53,7 +63,8 @@ function createClient(config: ImapAccountConfig): ImapFlow {
   return new ImapFlow({
     host: config.host,
     port: config.port,
-    secure: true,
+    // Port 143 is plain IMAP; imapflow upgrades it with STARTTLS.
+    secure: config.port !== 143,
     auth: { user: config.email, pass: config.appPassword },
     logger: false,
     disableAutoIdle: true,
@@ -151,7 +162,7 @@ export class ImapSession {
         internalDate: true,
         flags: true,
         labels: true,
-        source: { maxLength: options?.sourceMaxLength ?? 20000 },
+        source: { maxLength: options?.sourceMaxLength ?? SYNC_SOURCE_MAX_LENGTH },
       },
       { uid: true }
     );
@@ -193,10 +204,6 @@ export async function parseBodyText(source: Buffer): Promise<string> {
   } catch {
     return "";
   }
-}
-
-export async function makeSnippet(source: Buffer): Promise<string> {
-  return (await parseBodyText(source)).replace(/\s+/g, " ").slice(0, 400);
 }
 
 function stripHtml(html: string): string {

@@ -3,7 +3,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import { ChevronLeft, ChevronRight, Copy, EyeOff, Reply, Undo2, X } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -25,6 +25,7 @@ export type MailEmail = {
   senderEmail: string | null;
   snippet: string | null;
   bodyText: string | null;
+  bodyComplete: boolean;
   internalDate: Date | null;
   relevanceScore: number | null;
   matchReasons: string[] | null;
@@ -75,27 +76,34 @@ export function EmailPreviewDrawer({
   const isMobile = useIsMobile();
   const trpc = useTRPC();
   const queryClient = useQueryClient();
-  const getForApplicationKey = trpc.mail.getForApplication.queryKey({ applicationId });
+  const getForApplicationKey = useMemo(
+    () => trpc.mail.getForApplication.queryKey({ applicationId }),
+    [trpc, applicationId]
+  );
 
+  // Sync only stores complete bodies; anything else is fetched on open.
   const bodyQuery = useQuery({
     ...trpc.mail.getEmail.queryOptions({ emailId: email?.id ?? "" }),
-    enabled: !!email && !email.bodyText,
+    enabled: !!email && !email.bodyComplete,
+    // Failures are shown inline in the drawer.
+    throwOnError: false,
   });
 
+  const fetchedBody = bodyQuery.data?.bodyText;
+  const emailId = email?.id;
   useEffect(() => {
-    if (email && bodyQuery.data?.bodyText && !email.bodyText) {
-      queryClient.setQueryData<MailSearchData>(getForApplicationKey, (old) =>
-        old
-          ? {
-              ...old,
-              emails: old.emails.map((row) =>
-                row.id === email.id ? { ...row, bodyText: bodyQuery.data?.bodyText ?? null } : row
-              ),
-            }
-          : old
-      );
-    }
-  }, [bodyQuery.data, email, getForApplicationKey, queryClient]);
+    if (!emailId || !fetchedBody) return;
+    queryClient.setQueryData<MailSearchData>(getForApplicationKey, (old) => {
+      const row = old?.emails.find((r) => r.id === emailId);
+      if (!old || !row || (row.bodyComplete && row.bodyText === fetchedBody)) return old;
+      return {
+        ...old,
+        emails: old.emails.map((r) =>
+          r.id === emailId ? { ...r, bodyText: fetchedBody, bodyComplete: true } : r
+        ),
+      };
+    });
+  }, [emailId, fetchedBody, getForApplicationKey, queryClient]);
 
   const copyAddress = async () => {
     const address = email?.senderEmail;
@@ -109,9 +117,7 @@ export function EmailPreviewDrawer({
     : null;
 
   const body = email
-    ? (email.bodyText ??
-      bodyQuery.data?.bodyText ??
-      (bodyQuery.isFetching ? "" : (email.snippet ?? "")))
+    ? fetchedBody || email.bodyText || (bodyQuery.isFetching ? "" : (email.snippet ?? ""))
     : "";
 
   return (

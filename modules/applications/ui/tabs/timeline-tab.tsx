@@ -39,10 +39,7 @@ export function TimelineTab({ applicationId }: { applicationId: string }) {
     trpc.events.remove.mutationOptions({
       onSuccess: () => {
         toast.add({ type: "success", title: "Event deleted" });
-        queryClient.invalidateQueries({
-          queryKey: trpc.events.getManyForApplication.queryKey({ applicationId }),
-        });
-        queryClient.invalidateQueries({ queryKey: trpc.events.getManyForMonth.queryKey() });
+        queryClient.invalidateQueries({ queryKey: trpc.events.pathKey() });
       },
       onError: (error) =>
         toast.add({ type: "error", title: "Failed to delete", description: error.message }),
@@ -109,6 +106,7 @@ export function TimelineTab({ applicationId }: { applicationId: string }) {
                         <Button
                           variant="ghost"
                           size="icon-xs"
+                          aria-label={`Delete event "${event.title}"`}
                           onClick={() => handleDelete(event.id)}
                         >
                           <Trash2 />

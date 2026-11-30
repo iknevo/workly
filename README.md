@@ -81,12 +81,10 @@ Open [http://localhost:3000](http://localhost:3000).
 | --- | --- |
 | `NEXT_PUBLIC_APP_URL` | Public application URL |
 | `GROQ_API_KEY` | AI resume tailoring |
-| `ENCRYPTION_KEY` | Base64-encoded 32-byte AES-256-GCM key for email credentials |
+| `ENCRYPTION_KEY` | Base64-encoded 32-byte AES-256-GCM key for email credentials and API keys (`openssl rand -base64 32`) |
 | `TEXAPI_KEY` | LaTeX-to-PDF compilation |
 | `UPSTASH_REDIS_REST_URL` | Redis endpoint for rate limiting |
 | `UPSTASH_REDIS_REST_TOKEN` | Redis authentication token |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google calendar/email integration credentials |
-| `GOOGLE_REDIRECT_URI` | OAuth callback URL |
 
 Integrations that are not configured remain unavailable; the core application still requires Clerk and PostgreSQL.
 
