@@ -11,24 +11,24 @@ import {
   isJunkLabels,
   parseEmailAddress,
 } from "@/lib/email-matching";
-import { decrypt, encrypt } from "@/lib/encryption";
+import { decrypt, encrypt, isEncryptionConfigured } from "@/lib/encryption";
 import {
   ImapSession,
   type MailProvider,
+  SYNC_SOURCE_MAX_LENGTH,
   formatEnvelopeAddress,
-  makeSnippet,
   parseBodyText,
   resolveImapConfig,
   verifyConnection,
 } from "@/lib/imap";
 
-import { env } from "@/config/env";
 import { db } from "@/db";
 import { applications, emailApplications, emails, mailAccounts } from "@/db/schema";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 const PER_QUERY_EVAL_BUDGET = 100;
 const TOTAL_LIST_CAP = 2000;
+const LINK_CHUNK_SIZE = 500;
 
 function friendlyImapError(err: unknown, provider: MailProvider): string {
   const error = err as
@@ -60,6 +60,108 @@ function friendlyImapError(err: unknown, provider: MailProvider): string {
   return `Could not connect to ${provider}: ${message}`;
 }
 
+function contextFor(application: {
+  company: string;
+  mailKeywords: string[] | null;
+  mailExclusions: string[] | null;
+}): ScoreContext {
+  return {
+    companyPhrase: companyPhrase(application.company),
+    keywords: (application.mailKeywords ?? []).map((k) => k.trim()).filter(Boolean),
+    exclusions: (application.mailExclusions ?? []).map((e) => e.trim()).filter(Boolean),
+  };
+}
+
+type LinkCandidate = {
+  emailId: string;
+  fromEmail: string | null;
+  subject: string | null;
+  snippet: string | null;
+  bodyText: string | null;
+};
+
+/**
+ * Evaluates candidates against the application and inserts links for matches.
+ * Returns the ids of emails that were newly linked.
+ */
+async function linkMatches(
+  applicationId: string,
+  context: ScoreContext,
+  candidates: LinkCandidate[]
+): Promise<string[]> {
+  const values = [];
+  for (const candidate of candidates) {
+    const { include, score, reasons } = evaluateEmail({
+      from: candidate.fromEmail ?? "",
+      subject: candidate.subject ?? "",
+      snippet: candidate.snippet ?? "",
+      bodyText: candidate.bodyText,
+      context,
+    });
+    if (!include) continue;
+    values.push({
+      emailId: candidate.emailId,
+      applicationId,
+      relevanceScore: score,
+      matchReasons: reasons,
+    });
+  }
+
+  const inserted: string[] = [];
+  for (let i = 0; i < values.length; i += LINK_CHUNK_SIZE) {
+    const created = await db
+      .insert(emailApplications)
+      .values(values.slice(i, i + LINK_CHUNK_SIZE))
+      .onConflictDoNothing()
+      .returning({ emailId: emailApplications.emailId });
+    inserted.push(...created.map((row) => row.emailId));
+  }
+  return inserted;
+}
+
+/**
+ * Removes links that no longer match. Hidden links are kept so the user can
+ * still see and unhide them.
+ */
+async function removeStaleLinks(applicationId: string, context: ScoreContext): Promise<number> {
+  const links = await db
+    .select({
+      id: emailApplications.id,
+      fromEmail: emails.fromEmail,
+      subject: emails.subject,
+      snippet: emails.snippet,
+      bodyText: emails.bodyText,
+    })
+    .from(emailApplications)
+    .innerJoin(emails, eq(emailApplications.emailId, emails.id))
+    .where(
+      and(eq(emailApplications.applicationId, applicationId), eq(emailApplications.isHidden, false))
+    );
+
+  const stale = links
+    .filter(
+      (link) =>
+        !evaluateEmail({
+          from: link.fromEmail ?? "",
+          subject: link.subject ?? "",
+          snippet: link.snippet ?? "",
+          bodyText: link.bodyText ?? "",
+          context,
+        }).include
+    )
+    .map((link) => link.id);
+
+  let removed = 0;
+  for (let i = 0; i < stale.length; i += LINK_CHUNK_SIZE) {
+    const deleted = await db
+      .delete(emailApplications)
+      .where(inArray(emailApplications.id, stale.slice(i, i + LINK_CHUNK_SIZE)))
+      .returning({ id: emailApplications.id });
+    removed += deleted.length;
+  }
+  return removed;
+}
+
 async function performSync(userId: string, applicationId: string) {
   const [application] = await db
     .select()
@@ -73,255 +175,143 @@ async function performSync(userId: string, applicationId: string) {
     throw new TRPCError({ code: "BAD_REQUEST", message: "Connect an email account first." });
   }
 
-  const keywords = (application.mailKeywords ?? []).map((k) => k.trim()).filter(Boolean);
-  const exclusions = (application.mailExclusions ?? []).map((e) => e.trim()).filter(Boolean);
-
-  const context: ScoreContext = {
-    companyPhrase: companyPhrase(application.company),
-    keywords,
-  };
-
+  const context = contextFor(application);
+  const failures: string[] = [];
   let insertedCount = 0;
-  let removedCount = 0;
 
   for (const account of accounts) {
-    const config = resolveImapConfig({
-      provider: account.provider as MailProvider,
-      email: account.email,
-      appPassword: decrypt(account.appPassword),
-      host: account.host,
-      port: account.port,
-      folder: account.folder,
-    });
-
-    const session = new ImapSession(config);
+    const provider = account.provider as MailProvider;
+    let session: ImapSession | null = null;
     try {
+      const config = resolveImapConfig({
+        provider,
+        email: account.email,
+        appPassword: decrypt(account.appPassword),
+        host: account.host,
+        port: account.port,
+        folder: account.folder,
+      });
+
+      session = new ImapSession(config);
       await session.connect();
       const folder = await session.resolveFolder();
       await session.open(folder);
 
       const queries = buildImapSearchQueries({
         company: application.company,
-        keywords,
-        exclusions,
-        gmail: account.provider === "gmail",
+        keywords: context.keywords,
+        exclusions: context.exclusions,
+        gmail: provider === "gmail",
       });
 
       const processed = new Set<number>();
       let totalListed = 0;
 
       for (const query of queries) {
-        const uids = await session.search(query as SearchObject);
+        // UIDs grow over time, so sort descending to keep the newest mail
+        // when the caps below kick in.
+        const found = (await session.search(query as SearchObject)).sort((a, b) => b - a);
+        const uids = found
+          .filter((uid) => !processed.has(uid))
+          .slice(0, Math.max(0, TOTAL_LIST_CAP - totalListed));
         totalListed += uids.length;
-        if (totalListed > TOTAL_LIST_CAP)
-          uids.length = Math.max(0, TOTAL_LIST_CAP - (totalListed - uids.length));
+        for (const uid of uids) processed.add(uid);
+        if (uids.length === 0) continue;
 
-        const existingRows =
-          uids.length > 0
-            ? await db
-                .select({
-                  id: emails.id,
-                  messageUid: emails.messageUid,
-                  fromEmail: emails.fromEmail,
-                  subject: emails.subject,
-                  snippet: emails.snippet,
-                })
-                .from(emails)
-                .where(and(eq(emails.mailAccountId, account.id), inArray(emails.messageUid, uids)))
-            : [];
-        const byUid = new Map(existingRows.map((r) => [r.messageUid, r]));
+        // Emails already stored (e.g. fetched while syncing another
+        // application) still need to be evaluated for this one.
+        const existingRows = await db
+          .select({
+            emailId: emails.id,
+            messageUid: emails.messageUid,
+            fromEmail: emails.fromEmail,
+            subject: emails.subject,
+            snippet: emails.snippet,
+            bodyText: emails.bodyText,
+          })
+          .from(emails)
+          .where(and(eq(emails.mailAccountId, account.id), inArray(emails.messageUid, uids)));
+        insertedCount += (await linkMatches(application.id, context, existingRows)).length;
 
-        const unfetchedUids: number[] = [];
-        for (const uid of uids) {
-          if (processed.has(uid)) continue;
-          processed.add(uid);
-          if (byUid.has(uid)) continue;
-          if (unfetchedUids.length >= PER_QUERY_EVAL_BUDGET) break;
-          unfetchedUids.push(uid);
+        const storedUids = new Set(existingRows.map((r) => r.messageUid));
+        const unfetchedUids = uids
+          .filter((uid) => !storedUids.has(uid))
+          .slice(0, PER_QUERY_EVAL_BUDGET);
+        if (unfetchedUids.length === 0) continue;
+
+        const rows: (typeof emails.$inferInsert)[] = [];
+        for (const uid of unfetchedUids) {
+          const fetched = await session.fetch(uid);
+          if (!fetched || isJunkLabels(fetched.labels)) continue;
+
+          const bodyText = await parseBodyText(fetched.source);
+          const bodyComplete = fetched.source.length < SYNC_SOURCE_MAX_LENGTH;
+          const from = formatEnvelopeAddress(fetched.envelope.from);
+          rows.push({
+            userId,
+            mailAccountId: account.id,
+            messageUid: uid,
+            threadId: null,
+            subject: fetched.envelope.subject || null,
+            fromEmail: from || null,
+            toEmail: formatEnvelopeAddress(fetched.envelope.to) || null,
+            senderEmail: parseEmailAddress(from) || null,
+            snippet: bodyText.replace(/\s+/g, " ").slice(0, 400),
+            // Keep a truncated body for matching; bodyComplete=false makes
+            // getEmail download the full message when it's opened.
+            bodyText,
+            bodyComplete,
+            internalDate: fetched.internalDate ?? fetched.envelope.date ?? null,
+            isRead: fetched.flags.has("\\Seen"),
+          });
         }
+        if (rows.length === 0) continue;
 
-        if (unfetchedUids.length > 0) {
-          const fetchedMessages: {
-            uid: number;
-            envelope: NonNullable<Awaited<ReturnType<typeof session.fetch>>>["envelope"];
-            labels: NonNullable<Awaited<ReturnType<typeof session.fetch>>>["labels"];
-            source: Buffer;
-            internalDate: Date | null;
-            flags: Set<string>;
-            to: string;
-          }[] = [];
-
-          for (const uid of unfetchedUids) {
-            const fetched = await session.fetch(uid);
-            if (!fetched) continue;
-            if (isJunkLabels(fetched.labels)) continue;
-            fetchedMessages.push({
-              uid,
-              envelope: fetched.envelope,
-              labels: fetched.labels,
-              source: fetched.source,
-              internalDate: fetched.internalDate,
-              flags: fetched.flags,
-              to: formatEnvelopeAddress(fetched.envelope.to),
-            });
-          }
-
-          if (fetchedMessages.length > 0) {
-            const insertValues = fetchedMessages.map((msg) => {
-              const from = formatEnvelopeAddress(msg.envelope.from);
-              return {
-                userId,
-                mailAccountId: account.id,
-                messageUid: msg.uid,
-                threadId: null,
-                subject: (msg.envelope.subject ?? "") || null,
-                fromEmail: from || null,
-                toEmail: msg.to || null,
-                senderEmail: parseEmailAddress(from) || null,
-                snippet: "",
-                bodyText: "",
-                internalDate: msg.internalDate ?? msg.envelope.date ?? null,
-                isRead: msg.flags.has("\\Seen"),
-              };
-            });
-
-            const inserted = await db
-              .insert(emails)
-              .values(insertValues)
-              .onConflictDoNothing()
-              .returning({ id: emails.id, messageUid: emails.messageUid });
-
-            const insertedByUid = new Map(inserted.map((r) => [r.messageUid, r]));
-
-            for (const msg of fetchedMessages) {
-              const snippet = await makeSnippet(msg.source);
-              const bodyText = await parseBodyText(msg.source);
-
-              const insertedRow = insertedByUid.get(msg.uid);
-              if (insertedRow) {
-                await db
-                  .update(emails)
-                  .set({ snippet, bodyText })
-                  .where(eq(emails.id, insertedRow.id));
-              }
-
-              let existing:
-                | {
-                    id: string;
-                    messageUid: number;
-                    fromEmail: string | null;
-                    subject: string | null;
-                    snippet: string | null;
-                  }
-                | undefined;
-              if (insertedRow) {
-                const from = formatEnvelopeAddress(msg.envelope.from);
-                existing = {
-                  id: insertedRow.id,
-                  messageUid: msg.uid,
-                  fromEmail: from,
-                  subject: msg.envelope.subject ?? null,
-                  snippet,
-                };
-              } else {
-                const [row] = await db
-                  .select({
-                    id: emails.id,
-                    messageUid: emails.messageUid,
-                    fromEmail: emails.fromEmail,
-                    subject: emails.subject,
-                    snippet: emails.snippet,
-                  })
-                  .from(emails)
-                  .where(and(eq(emails.mailAccountId, account.id), eq(emails.messageUid, msg.uid)))
-                  .limit(1);
-                existing = row ?? undefined;
-              }
-
-              if (!existing) continue;
-
-              const from = existing.fromEmail ?? "";
-              const subject = existing.subject ?? "";
-              const snip = existing.snippet ?? "";
-
-              const { include, score, reasons } = evaluateEmail({
-                from,
-                subject,
-                snippet: snip,
-                bodyText,
-                context,
-              });
-              if (!include) continue;
-
-              const [link] = await db
-                .insert(emailApplications)
-                .values({
-                  emailId: existing.id,
-                  applicationId: application.id,
-                  relevanceScore: score,
-                  matchReasons: reasons,
-                })
-                .onConflictDoNothing()
-                .returning({ id: emailApplications.id });
-
-              if (link) insertedCount += 1;
-            }
-          }
-        }
+        await db.insert(emails).values(rows).onConflictDoNothing();
+        const storedRows = await db
+          .select({
+            emailId: emails.id,
+            messageUid: emails.messageUid,
+            fromEmail: emails.fromEmail,
+            subject: emails.subject,
+            snippet: emails.snippet,
+            bodyText: emails.bodyText,
+          })
+          .from(emails)
+          .where(
+            and(
+              eq(emails.mailAccountId, account.id),
+              inArray(
+                emails.messageUid,
+                rows.map((r) => r.messageUid)
+              )
+            )
+          );
+        insertedCount += (await linkMatches(application.id, context, storedRows)).length;
       }
     } catch (err) {
       console.error("IMAP sync error", err);
+      failures.push(`${account.email}: ${friendlyImapError(err, provider)}`);
     } finally {
-      session.release();
-      await session.close();
+      if (session) {
+        session.release();
+        await session.close();
+      }
     }
   }
 
-  const links = await db
-    .select({
-      id: emailApplications.id,
-      fromEmail: emails.fromEmail,
-      subject: emails.subject,
-      snippet: emails.snippet,
-      bodyText: emails.bodyText,
-    })
-    .from(emailApplications)
-    .innerJoin(emails, eq(emailApplications.emailId, emails.id))
-    .where(eq(emailApplications.applicationId, applicationId));
-
-  const stale: string[] = [];
-  for (const link of links) {
-    const { include } = evaluateEmail({
-      from: link.fromEmail ?? "",
-      subject: link.subject ?? "",
-      snippet: link.snippet ?? "",
-      bodyText: link.bodyText ?? "",
-      context,
-    });
-    if (!include) stale.push(link.id);
+  if (failures.length === accounts.length) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: failures.join("\n") });
   }
 
-  if (stale.length > 0) {
-    const deleted = await db
-      .delete(emailApplications)
-      .where(inArray(emailApplications.id, stale))
-      .returning({ id: emailApplications.id });
-    removedCount = deleted.length;
-  }
-
-  return { insertedCount, removedCount };
+  const removedCount = await removeStaleLinks(application.id, context);
+  return { insertedCount, removedCount, failures };
 }
 
-const LINK_CHUNK_SIZE = 500;
-
-async function reevaluateStoredEmails(
-  userId: string,
-  applicationId: string,
-  context: ScoreContext
-) {
-  const stored = await db
+function loadStoredEmails(userId: string) {
+  return db
     .select({
-      id: emails.id,
+      emailId: emails.id,
       fromEmail: emails.fromEmail,
       subject: emails.subject,
       snippet: emails.snippet,
@@ -329,73 +319,21 @@ async function reevaluateStoredEmails(
     })
     .from(emails)
     .where(eq(emails.userId, userId));
+}
 
-  const links = await db
-    .select({ id: emailApplications.id, emailId: emailApplications.emailId })
-    .from(emailApplications)
-    .where(eq(emailApplications.applicationId, applicationId));
-
-  const linkByEmailId = new Map(links.map((link) => [link.emailId, link]));
-  const keepLinkIds = new Set<string>();
-
-  const inserts: {
-    emailId: string;
-    applicationId: string;
-    relevanceScore: number;
-    matchReasons: string[];
-  }[] = [];
-
-  for (const row of stored) {
-    const { include, score, reasons } = evaluateEmail({
-      from: row.fromEmail ?? "",
-      subject: row.subject ?? "",
-      snippet: row.snippet ?? "",
-      bodyText: row.bodyText,
-      context,
-    });
-    if (!include) continue;
-
-    const link = linkByEmailId.get(row.id);
-    if (link) {
-      keepLinkIds.add(link.id);
-    } else {
-      inserts.push({
-        emailId: row.id,
-        applicationId,
-        relevanceScore: score,
-        matchReasons: reasons,
-      });
-    }
-  }
-
-  let insertedCount = 0;
-  for (let i = 0; i < inserts.length; i += LINK_CHUNK_SIZE) {
-    const chunk = inserts.slice(i, i + LINK_CHUNK_SIZE);
-    const created = await db
-      .insert(emailApplications)
-      .values(chunk)
-      .onConflictDoNothing()
-      .returning({ id: emailApplications.id });
-    insertedCount += created.length;
-  }
-
-  const staleIds = links.filter((link) => !keepLinkIds.has(link.id)).map((link) => link.id);
-  let removedCount = 0;
-  for (let i = 0; i < staleIds.length; i += LINK_CHUNK_SIZE) {
-    const chunk = staleIds.slice(i, i + LINK_CHUNK_SIZE);
-    const deleted = await db
-      .delete(emailApplications)
-      .where(inArray(emailApplications.id, chunk))
-      .returning({ id: emailApplications.id });
-    removedCount += deleted.length;
-  }
-
-  return { insertedCount, removedCount };
+async function reevaluateStoredEmails(
+  userId: string,
+  applicationId: string,
+  context: ScoreContext
+) {
+  const linked = await linkMatches(applicationId, context, await loadStoredEmails(userId));
+  const removedCount = await removeStaleLinks(applicationId, context);
+  return { insertedCount: linked.length, removedCount };
 }
 
 export const mailRouter = createTRPCRouter({
   isConfigured: protectedProcedure.query(async () => {
-    return { configured: Boolean(env.ENCRYPTION_KEY) };
+    return { configured: isEncryptionConfigured() };
   }),
 
   connect: protectedProcedure
@@ -409,10 +347,10 @@ export const mailRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      if (!env.ENCRYPTION_KEY) {
+      if (!isEncryptionConfigured()) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: "Email integration is not configured. Add ENCRYPTION_KEY to your environment.",
+          message: "Email integration isn't available on this server yet.",
         });
       }
 
@@ -517,6 +455,7 @@ export const mailRouter = createTRPCRouter({
           senderEmail: emails.senderEmail,
           snippet: emails.snippet,
           bodyText: emails.bodyText,
+          bodyComplete: emails.bodyComplete,
           internalDate: emails.internalDate,
           isRead: emails.isRead,
           relevanceScore: emailApplications.relevanceScore,
@@ -544,6 +483,7 @@ export const mailRouter = createTRPCRouter({
           userId: emails.userId,
           messageUid: emails.messageUid,
           bodyText: emails.bodyText,
+          bodyComplete: emails.bodyComplete,
           account: {
             id: mailAccounts.id,
             provider: mailAccounts.provider,
@@ -562,19 +502,20 @@ export const mailRouter = createTRPCRouter({
 
       if (email.userId !== ctx.user.id) throw new TRPCError({ code: "NOT_FOUND" });
 
-      if (email.bodyText) return { bodyText: email.bodyText };
+      if (email.bodyComplete && email.bodyText) return { bodyText: email.bodyText };
 
-      const config = resolveImapConfig({
-        provider: email.account.provider as MailProvider,
-        email: email.account.email,
-        appPassword: decrypt(email.account.appPassword),
-        host: email.account.host,
-        port: email.account.port,
-        folder: email.account.folder,
-      });
-
-      const session = new ImapSession(config);
+      let session: ImapSession | null = null;
       try {
+        session = new ImapSession(
+          resolveImapConfig({
+            provider: email.account.provider as MailProvider,
+            email: email.account.email,
+            appPassword: decrypt(email.account.appPassword),
+            host: email.account.host,
+            port: email.account.port,
+            folder: email.account.folder,
+          })
+        );
         await session.connect();
         const folder = await session.resolveFolder();
         await session.open(folder);
@@ -583,16 +524,18 @@ export const mailRouter = createTRPCRouter({
         if (bodyText) {
           await db
             .update(emails)
-            .set({ bodyText, updatedAt: new Date() })
+            .set({ bodyText, bodyComplete: true, updatedAt: new Date() })
             .where(eq(emails.id, email.id));
         }
-        return { bodyText: bodyText || null };
+        return { bodyText: bodyText || email.bodyText || null };
       } catch (err) {
         console.error("IMAP email fetch error", err);
-        return { bodyText: null };
+        return { bodyText: email.bodyText || null };
       } finally {
-        session.release();
-        await session.close();
+        if (session) {
+          session.release();
+          await session.close();
+        }
       }
     }),
 
@@ -626,15 +569,21 @@ export const mailRouter = createTRPCRouter({
         .update(applications)
         .set({ mailKeywords: keywords, updatedAt: new Date() })
         .where(and(eq(applications.id, input.applicationId), eq(applications.userId, ctx.user.id)))
-        .returning({ id: applications.id, company: applications.company });
+        .returning({
+          id: applications.id,
+          company: applications.company,
+          mailKeywords: applications.mailKeywords,
+          mailExclusions: applications.mailExclusions,
+        });
 
       if (!updated) throw new TRPCError({ code: "NOT_FOUND" });
 
-      const result = await reevaluateStoredEmails(ctx.user.id, input.applicationId, {
-        companyPhrase: companyPhrase(updated.company),
-        keywords,
-      });
-      return { ...updated, ...result, needsSync: true };
+      const result = await reevaluateStoredEmails(
+        ctx.user.id,
+        input.applicationId,
+        contextFor(updated)
+      );
+      return { id: updated.id, company: updated.company, ...result, needsSync: true };
     }),
 
   sync: protectedProcedure
@@ -651,27 +600,42 @@ export const mailRouter = createTRPCRouter({
           id: applications.id,
           company: applications.company,
           mailKeywords: applications.mailKeywords,
+          mailExclusions: applications.mailExclusions,
         })
         .from(applications)
         .where(and(eq(applications.id, input.applicationId), eq(applications.userId, ctx.user.id)))
         .limit(1);
       if (!application) throw new TRPCError({ code: "NOT_FOUND" });
 
-      await db
-        .delete(emailApplications)
-        .where(eq(emailApplications.applicationId, input.applicationId));
-
+      // Sync first: if every account fails it throws and the existing links
+      // stay untouched.
       const syncResult = await performSync(ctx.user.id, input.applicationId);
 
-      const keywords = (application.mailKeywords ?? []).map((k) => k.trim()).filter(Boolean);
-      const reevalResult = await reevaluateStoredEmails(ctx.user.id, input.applicationId, {
-        companyPhrase: companyPhrase(application.company),
-        keywords,
-      });
+      // Rebuild visible links from scratch so scores and reasons are fresh.
+      // Hidden links are kept so hiding survives a rematch.
+      const cleared = await db
+        .delete(emailApplications)
+        .where(
+          and(
+            eq(emailApplications.applicationId, input.applicationId),
+            eq(emailApplications.isHidden, false)
+          )
+        )
+        .returning({ emailId: emailApplications.emailId });
+      const relinked = await linkMatches(
+        application.id,
+        contextFor(application),
+        await loadStoredEmails(ctx.user.id)
+      );
 
+      const before = new Set(cleared.map((row) => row.emailId));
+      const after = new Set(relinked);
       return {
-        insertedCount: syncResult.insertedCount + reevalResult.insertedCount,
-        removedCount: syncResult.removedCount + reevalResult.removedCount,
+        insertedCount:
+          syncResult.insertedCount + relinked.filter((emailId) => !before.has(emailId)).length,
+        removedCount:
+          syncResult.removedCount + cleared.filter((row) => !after.has(row.emailId)).length,
+        failures: syncResult.failures,
       };
     }),
 

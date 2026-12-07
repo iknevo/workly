@@ -183,7 +183,8 @@ function CalendarPageContent() {
   const updateTimes = useMutation(
     trpc.events.update.mutationOptions({
       onSuccess: () => {
-        queryClient.invalidateQueries({ queryKey: trpc.events.getManyForMonth.queryKey() });
+        // Covers the month view and every application's Timeline tab.
+        queryClient.invalidateQueries({ queryKey: trpc.events.pathKey() });
       },
     })
   );

@@ -2,7 +2,7 @@ import { TRPCError } from "@trpc/server";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 
-import { encrypt } from "@/lib/encryption";
+import { encrypt, isEncryptionConfigured } from "@/lib/encryption";
 
 import { db } from "@/db";
 import { profileUpdateSchema, updateUserSchema, users } from "@/db/schema";
@@ -10,8 +10,8 @@ import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
 
 export const usersRouter = createTRPCRouter({
   getMe: protectedProcedure.query(async ({ ctx }) => {
-    const { user } = ctx;
-    return user;
+    // Never send the (encrypted) API key to the browser.
+    return { ...ctx.user, aiApiKey: undefined };
   }),
 
   getApiKeyStatus: protectedProcedure.query(async ({ ctx }) => {
@@ -26,6 +26,12 @@ export const usersRouter = createTRPCRouter({
   updateApiKey: protectedProcedure
     .input(z.object({ apiKey: z.string().trim() }))
     .mutation(async ({ ctx, input }) => {
+      if (input.apiKey && !isEncryptionConfigured()) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Saving API keys isn't available on this server yet.",
+        });
+      }
       const encrypted = input.apiKey ? encrypt(input.apiKey) : null;
       await db
         .update(users)

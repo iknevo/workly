@@ -1,12 +1,9 @@
 import { auth } from "@clerk/nextjs/server";
 import { TRPCError, initTRPC } from "@trpc/server";
-import { eq } from "drizzle-orm";
 import superjson from "superjson";
 
 import { checkRateLimit, generalRateLimit } from "@/lib/rate-limit";
-
-import { db } from "@/db";
-import { users } from "@/db/schema";
+import { findOrCreateUser } from "@/lib/users";
 
 export const createTRPCContext = async () => {
   const { userId } = await auth();
@@ -31,7 +28,7 @@ export const protectedProcedure = t.procedure.use(async function isAuthed(opts) 
     throw new TRPCError({ code: "UNAUTHORIZED" });
   }
 
-  const [user] = await db.select().from(users).where(eq(users.clerkId, ctx.clerkUserId)).limit(1);
+  const user = await findOrCreateUser(ctx.clerkUserId);
 
   if (!user) {
     throw new TRPCError({ code: "UNAUTHORIZED" });

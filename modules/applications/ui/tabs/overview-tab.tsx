@@ -30,9 +30,9 @@ export function OverviewTab({ application }: { application: Application }) {
     trpc.applications.remove.mutationOptions({
       onSuccess: () => {
         toast.add({ type: "success", title: "Application deleted" });
-        queryClient.invalidateQueries({ queryKey: trpc.applications.getMany.queryKey() });
-        queryClient.invalidateQueries({ queryKey: trpc.applications.getPaginated.queryKey() });
-        queryClient.invalidateQueries({ queryKey: trpc.applications.getSources.queryKey() });
+        queryClient.invalidateQueries({ queryKey: trpc.applications.pathKey() });
+        // The application's events are cascade-deleted too.
+        queryClient.invalidateQueries({ queryKey: trpc.events.pathKey() });
         router.push("/applications");
       },
       onError: (error) =>
@@ -64,7 +64,12 @@ export function OverviewTab({ application }: { application: Application }) {
               <Pencil />
               Edit
             </Link>
-            <Button variant="outline" size="sm" onClick={handleDelete}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleDelete}
+              disabled={remove.isPending || remove.isSuccess}
+            >
               <Trash2 />
               Delete
             </Button>

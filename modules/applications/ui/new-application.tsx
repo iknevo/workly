@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,10 +12,12 @@ import { useTRPC } from "@/trpc/client";
 export function NewApplication() {
   const router = useRouter();
   const trpc = useTRPC();
+  const queryClient = useQueryClient();
 
   const create = useMutation(
     trpc.applications.create.mutationOptions({
       onSuccess: (application) => {
+        queryClient.invalidateQueries({ queryKey: trpc.applications.pathKey() });
         toast.add({ type: "success", title: "Application created", description: "Good luck!" });
         router.push(`/applications/${application.id}`);
       },
@@ -48,7 +50,8 @@ export function NewApplication() {
           <ApplicationForm
             onSubmit={(data) => create.mutate(data)}
             submitLabel="Create application"
-            submitting={create.isPending}
+            // Stay disabled while navigating away to prevent a duplicate create.
+            submitting={create.isPending || create.isSuccess}
           />
         </CardContent>
       </Card>

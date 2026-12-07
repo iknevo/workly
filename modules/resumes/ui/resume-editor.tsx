@@ -103,8 +103,11 @@ export function ResumeEditor({
 
   const update = useMutation(
     trpc.resumes.update.mutationOptions({
-      onSuccess: () => {
+      onSuccess: (updated) => {
         toast.add({ type: "success", title: "Resume saved" });
+        // Seed the detail cache with the saved row so the view page (and a
+        // later re-edit) never starts from the pre-save version.
+        queryClient.setQueryData(trpc.resumes.getOne.queryKey({ id: updated.id }), updated);
         queryClient.invalidateQueries({ queryKey: trpc.resumes.getMany.queryKey() });
         onDone();
       },
@@ -175,7 +178,8 @@ export function ResumeEditor({
     };
   }, []);
 
-  const pending = update.isPending || create.isPending;
+  // Stay disabled while navigating away after success to prevent duplicates.
+  const pending = update.isPending || create.isPending || update.isSuccess || create.isSuccess;
   const valid = title.trim().length > 0 && content.trim().length > 0;
 
   const onSubmit = (values: ResumeFormValues) => {

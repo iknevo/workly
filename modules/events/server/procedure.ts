@@ -1,10 +1,16 @@
 import { TRPCError } from "@trpc/server";
-import { and, asc, eq, gte, lte } from "drizzle-orm";
+import { and, asc, eq, gte, isNull, lte, or } from "drizzle-orm";
 import { z } from "zod";
 
 import { db } from "@/db";
 import { applications, events, insertEventSchema, updateEventSchema } from "@/db/schema";
 import { createTRPCRouter, protectedProcedure } from "@/trpc/init";
+
+function assertValidRange(startTime: Date, endTime: Date | null | undefined) {
+  if (endTime && endTime <= startTime) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "End time must be after the start time." });
+  }
+}
 
 export const eventsRouter = createTRPCRouter({
   getManyForMonth: protectedProcedure
@@ -23,12 +29,36 @@ export const eventsRouter = createTRPCRouter({
         .where(
           and(
             eq(events.userId, user.id),
-            gte(events.startTime, input.start),
-            lte(events.startTime, input.end)
+            // Overlap, not just start-in-range, so multi-day events that
+            // began before the range still show up.
+            lte(events.startTime, input.end),
+            or(
+              gte(events.endTime, input.start),
+              and(isNull(events.endTime), gte(events.startTime, input.start))
+            )
           )
         )
         .orderBy(asc(events.startTime));
     }),
+
+  getNext: protectedProcedure.query(async ({ ctx }) => {
+    const [next] = await db
+      .select({
+        event: events,
+        application: {
+          id: applications.id,
+          company: applications.company,
+          position: applications.position,
+        },
+      })
+      .from(events)
+      .leftJoin(applications, eq(events.applicationId, applications.id))
+      .where(and(eq(events.userId, ctx.user.id), gte(events.startTime, new Date())))
+      .orderBy(asc(events.startTime))
+      .limit(1);
+
+    return next ? { ...next.event, application: next.application } : null;
+  }),
 
   getManyForApplication: protectedProcedure
     .input(z.object({ applicationId: z.uuid() }))
@@ -54,6 +84,7 @@ export const eventsRouter = createTRPCRouter({
     .input(insertEventSchema.omit({ userId: true }))
     .mutation(async ({ ctx, input }) => {
       const { user } = ctx;
+      assertValidRange(input.startTime, input.endTime);
 
       if (input.applicationId) {
         const [application] = await db
@@ -94,6 +125,19 @@ export const eventsRouter = createTRPCRouter({
           .limit(1);
 
         if (!application) throw new TRPCError({ code: "NOT_FOUND" });
+      }
+
+      if (input.startTime !== undefined || input.endTime !== undefined) {
+        const [existing] = await db
+          .select({ startTime: events.startTime, endTime: events.endTime })
+          .from(events)
+          .where(and(eq(events.id, input.id), eq(events.userId, user.id)))
+          .limit(1);
+        if (!existing) throw new TRPCError({ code: "NOT_FOUND" });
+        assertValidRange(
+          input.startTime ?? existing.startTime,
+          input.endTime === undefined ? existing.endTime : input.endTime
+        );
       }
 
       const [updated] = await db

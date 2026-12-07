@@ -119,11 +119,13 @@ export function normalizeSkills(
     if (items.length === 0) return [];
     return [{ category: "Skills", items }];
   }
+  // While editing, return groups untouched: trimming here would strip the
+  // space a user just typed in a multi-word category name.
+  if (preserveEmpty) return value as ProfileSkillGroup[];
   const groups = (value as ProfileSkillGroup[]).map((group) => ({
     category: group.category.trim(),
     items: Array.from(new Set(group.items.map((s) => s.trim()).filter(Boolean))),
   }));
-  if (preserveEmpty) return groups;
   return groups.filter((group) => group.category.length > 0 && group.items.length > 0);
 }
 
@@ -341,6 +343,8 @@ export const emails = pgTable(
     senderEmail: text("sender_email"),
     snippet: text("snippet"),
     bodyText: text("body_text"),
+    /** True once bodyText holds the complete message (sync only downloads a prefix). */
+    bodyComplete: boolean("body_complete").default(false).notNull(),
     internalDate: timestamp("internal_date"),
     isRead: boolean("is_read").default(false).notNull(),
     createdAt: timestamp("created_at").defaultNow().notNull(),
